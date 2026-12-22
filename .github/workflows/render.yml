@@ -107,7 +107,7 @@ jobs:
           PY
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add "stories/${{ inputs.project }}/voice.mp3" "stories/${{ inputs.project }}/words.json"
+          git add -f "stories/${{ inputs.project }}/voice.mp3" "stories/${{ inputs.project }}/words.json"
           git diff --cached --quiet || git commit -m "Add voice.mp3 & words.json for ${{ inputs.project }}"
           git push
 
