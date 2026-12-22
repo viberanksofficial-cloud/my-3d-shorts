@@ -61,7 +61,7 @@ jobs:
       - name: Install system OpenGL, FFmpeg & Fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libegl1-mesa libgles2-mesa libgl1-mesa-dri libgl1-mesa-glx fonts-liberation fonts-dejavu-core
+          sudo apt-get install -y ffmpeg libegl1 libgles2 libgl1 libgl1-mesa-dri fonts-liberation fonts-dejavu-core
 
       - name: Patch engine (EGL, sleek font, smaller captions, no-blur & 60 FPS)
         env:
