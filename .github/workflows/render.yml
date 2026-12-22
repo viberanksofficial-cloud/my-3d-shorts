@@ -6,12 +6,12 @@ on:
       mode:
         description: "Kya chalana hai?"
         required: true
-        default: "test"
+        default: "words"
         type: choice
         options:
-          - test
           - words
           - render
+          - test
       project:
         description: "Project folder name (e.g. video1)"
         required: false
@@ -65,19 +65,28 @@ jobs:
               )
           PY
 
-      - name: Generate words.json from voice.mp3
+      - name: Convert any audio to voice.mp3 & generate words.json
         if: inputs.mode == 'words'
         run: |
           pip install -q faster-whisper
           python - << 'PY'
-          import json, pathlib
+          import json, pathlib, subprocess
           from faster_whisper import WhisperModel
 
           proj = "${{ inputs.project }}".strip() or "video1"
           folder = pathlib.Path("stories") / proj
           mp3 = folder / "voice.mp3"
           if not mp3.exists():
-              raise FileNotFoundError(f"Missing {mp3}! Pehle stories/{proj}/voice.mp3 upload karo.")
+              cands = sorted(
+                  [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in (".wav", ".mp3", ".m4a", ".ogg", ".flac")],
+                  key=lambda p: p.stat().st_mtime,
+                  reverse=True,
+              )
+              if not cands:
+                  raise FileNotFoundError(f"Koi audio file nahi mili stories/{proj}/ me!")
+              src = cands[0]
+              print(f"Found audio: {src.name} -> converting to voice.mp3")
+              subprocess.run(["ffmpeg", "-y", "-i", str(src), "-vn", "-b:a", "192k", str(mp3)], check=True)
 
           model = WhisperModel("base", device="cpu", compute_type="int8")
           segments, _ = model.transcribe(str(mp3), word_timestamps=True)
@@ -98,8 +107,8 @@ jobs:
           PY
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add "stories/${{ inputs.project }}/words.json"
-          git diff --cached --quiet || git commit -m "Add words.json for ${{ inputs.project }}"
+          git add "stories/${{ inputs.project }}/voice.mp3" "stories/${{ inputs.project }}/words.json"
+          git diff --cached --quiet || git commit -m "Add voice.mp3 & words.json for ${{ inputs.project }}"
           git push
 
       - name: Install engine requirements
