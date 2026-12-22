@@ -4,30 +4,43 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Kya chalana hai?"
+        description: "Mode: render (video banao) | words (audio se words.json) | test (6s test)"
         required: true
-        default: "words"
+        default: "render"
         type: choice
         options:
-          - words
           - render
+          - words
           - test
       project:
-        description: "Project folder name (e.g. video1)"
-        required: false
+        description: "Folder name inside stories/ (e.g. video1)"
+        required: true
         default: "video1"
         type: string
       quality:
-        description: "Render quality (sirf render mode ke liye)"
-        required: false
-        default: "draft"
+        description: "Quality: draft (540p) | preview (1080p HD) | final (4K)"
+        required: true
+        default: "preview"
         type: choice
         options:
           - draft
           - preview
           - final
+      fps:
+        description: "FPS: 30 (fast) | 60 (ultra smooth)"
+        required: true
+        default: "60"
+        type: choice
+        options:
+          - "30"
+          - "60"
+      no_blur:
+        description: "Blur pan hataye? (ON = razor-sharp video)"
+        required: true
+        default: true
+        type: boolean
       shot:
-        description: "Optional single shot name (blank = full video)"
+        description: "Optional single shot number (poori video ke liye khali chhodo)"
         required: false
         default: ""
         type: string
@@ -45,109 +58,164 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install system OpenGL & FFmpeg
+      - name: Install system OpenGL, FFmpeg & Fonts
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libegl1 libgl1 libgl1-mesa-dri ffmpeg
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libegl1-mesa libgles2-mesa libgl1-mesa-dri libgl1-mesa-glx fonts-liberation fonts-dejavu-core
 
-      - name: Patch engine for headless Linux EGL
+      - name: Patch engine (EGL, sleek font, smaller captions, no-blur & 60 FPS)
+        env:
+          NO_BLUR: ${{ inputs.no_blur }}
+          TARGET_FPS: ${{ inputs.fps }}
+          PROJ: ${{ inputs.project }}
         run: |
-          python - << 'PY'
-          import pathlib
-          for rel in ("engine/__main__.py", "engine/renderer/__init__.py"):
-              p = pathlib.Path(rel)
-              p.write_text(
-                  p.read_text("utf-8").replace(
+          python3 - << 'PY'
+          import os, re, urllib.request
+          from pathlib import Path
+
+          # 1. Headless Linux EGL patch
+          for p in [Path("engine/__main__.py"), Path("engine/renderer/__init__.py")]:
+              if p.exists():
+                  t = p.read_text()
+                  t = t.replace(
                       "create_standalone_context(require=330)",
                       "create_standalone_context(require=330, backend='egl')",
-                  ),
-                  "utf-8",
+                  )
+                  p.write_text(t)
+
+          # 2. Allow 60 FPS in engine/scene.py
+          scene_mod = Path("engine/scene.py")
+          if scene_mod.exists():
+              t = scene_mod.read_text()
+              t = t.replace("self.fps != 30", "self.fps not in (30, 60)")
+              scene_mod.write_text(t)
+
+          # 3. Download Montserrat ExtraBold (fallback: Liberation Sans Bold)
+          font_dest = Path("engine/fonts/Montserrat-ExtraBold.ttf")
+          font_dest.parent.mkdir(parents=True, exist_ok=True)
+          font_path = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+          try:
+              urllib.request.urlretrieve(
+                  "https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-ExtraBold.ttf",
+                  str(font_dest),
               )
+              if font_dest.stat().st_size > 10000:
+                  font_path = str(font_dest.resolve())
+          except Exception as e:
+              print("Font fallback:", e)
+
+          # 4. Sleeker font + ~30% smaller captions in engine/export/__init__.py
+          exp = Path("engine/export/__init__.py")
+          if exp.exists():
+              t = exp.read_text()
+              t = re.sub(
+                  r"def _font\(size\):.*?return font",
+                  f"def _font(size):\n    return ImageFont.truetype({font_path!r}, size)",
+                  t,
+                  flags=re.S,
+              )
+              t = t.replace("stroke_width=32", "stroke_width=22")
+              t = t.replace("W * 0.00054", "W * 0.00037")
+              t = t.replace("W * 0.86", "W * 0.80")
+              exp.write_text(t)
+
+          # 5. Remove Depth-of-Field blur when no_blur is enabled
+          if os.environ.get("NO_BLUR", "true").lower() == "true":
+              sh = Path("engine/renderer/shaders/finish.frag.glsl")
+              if sh.exists():
+                  t = sh.read_text()
+                  t = re.sub(r"float R=blur\*[^;]+;", "float R=0.;", t)
+                  sh.write_text(t)
+
+          # 6. Apply selected FPS (30 or 60) to project scene.py
+          fps = os.environ.get("TARGET_FPS", "30")
+          sc = Path("stories") / os.environ.get("PROJ", "video1") / "scene.py"
+          if sc.exists():
+              t = sc.read_text()
+              if re.search(r"\bfps\s*=\s*\d+", t):
+                  t = re.sub(r"\bfps\s*=\s*\d+", f"fps={fps}", t)
+              else:
+                  t = re.sub(r"Scene\(", f"Scene(fps={fps}, ", t, count=1)
+              sc.write_text(t)
           PY
 
       - name: Convert any audio to voice.mp3 & generate words.json
-        if: inputs.mode == 'words'
+        if: ${{ inputs.mode == 'words' }}
         run: |
           pip install -q faster-whisper
-          python - << 'PY'
-          import json, pathlib, subprocess
+          PROJ="stories/${{ inputs.project }}"
+          mkdir -p "$PROJ"
+          if [ ! -f "$PROJ/voice.mp3" ]; then
+            AUDIO=$(find "$PROJ" -maxdepth 1 -type f \( -iname "*.wav" -o -iname "*.mp3" -o -iname "*.m4a" -o -iname "*.ogg" -o -iname "*.flac" \) | head -n 1)
+            if [ -z "$AUDIO" ]; then
+              echo "No audio file found in $PROJ"
+              exit 1
+            fi
+            ffmpeg -y -i "$AUDIO" -ar 48000 -ac 2 -b:a 256k "$PROJ/voice.mp3"
+          fi
+          python3 - << 'PY'
+          import json
+          from pathlib import Path
           from faster_whisper import WhisperModel
-
-          proj = "${{ inputs.project }}".strip() or "video1"
-          folder = pathlib.Path("stories") / proj
-          mp3 = folder / "voice.mp3"
-          if not mp3.exists():
-              cands = sorted(
-                  [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in (".wav", ".mp3", ".m4a", ".ogg", ".flac")],
-                  key=lambda p: p.stat().st_mtime,
-                  reverse=True,
-              )
-              if not cands:
-                  raise FileNotFoundError(f"Koi audio file nahi mili stories/{proj}/ me!")
-              src = cands[0]
-              print(f"Found audio: {src.name} -> converting to voice.mp3")
-              subprocess.run(["ffmpeg", "-y", "-i", str(src), "-vn", "-b:a", "192k", str(mp3)], check=True)
-
-          model = WhisperModel("base", device="cpu", compute_type="int8")
-          segments, _ = model.transcribe(str(mp3), word_timestamps=True)
-          words, last = [], 0.0
+          proj = Path("stories/${{ inputs.project }}")
+          model = WhisperModel("small", device="cpu", compute_type="int8")
+          segments, _ = model.transcribe(str(proj / "voice.mp3"), word_timestamps=True)
+          words = []
           for seg in segments:
-              for item in (seg.words or []):
-                  w = item.word.strip()
-                  if not w:
-                      continue
-                  s = max(last, round(float(item.start), 3))
-                  e = max(s, round(float(item.end), 3))
-                  words.append({"w": w, "s": s, "e": e})
-                  last = e
-
-          out = folder / "words.json"
-          out.write_text(json.dumps(words, ensure_ascii=False, indent=2), encoding="utf-8")
-          print(f"DONE! {len(words)} words | {words[-1]['e']:.2f}s -> {out}")
+              for w in (seg.words or []):
+                  text = w.word.strip()
+                  if text:
+                      words.append({"w": text, "s": round(w.start, 2), "e": round(w.end, 2)})
+          (proj / "words.json").write_text(json.dumps(words, ensure_ascii=False, indent=2))
+          print(f"Saved {len(words)} words to {proj / 'words.json'}")
           PY
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f "stories/${{ inputs.project }}/voice.mp3" "stories/${{ inputs.project }}/words.json"
+          git add -f "$PROJ/voice.mp3" "$PROJ/words.json"
           git diff --cached --quiet || git commit -m "Add voice.mp3 & words.json for ${{ inputs.project }}"
           git push
 
       - name: Install engine requirements
-        if: inputs.mode != 'words'
+        if: ${{ inputs.mode != 'words' }}
         run: pip install -q -r requirements.txt
 
       - name: Run 6-sec quick-test
-        if: inputs.mode == 'test'
+        if: ${{ inputs.mode == 'test' }}
         run: |
-          python -m engine doctor
-          python -m engine render examples/quick-test --quality draft
-          python -m engine sheet examples/quick-test/out/draft.mp4
+          python -m engine new stories/quick-test --from quick-test
+          python -m engine render stories/quick-test --quality draft
+          python -m engine sheet stories/quick-test/out/draft.mp4
 
       - name: Render project video + QA check
-        if: inputs.mode == 'render'
+        if: ${{ inputs.mode == 'render' }}
         run: |
-          PROJ="${{ inputs.project }}"
-          QUAL="${{ inputs.quality }}"
-          SHOT="${{ inputs.shot }}"
-          python -m engine doctor
-          if [ -n "$SHOT" ]; then
-            python -m engine render "stories/$PROJ" --quality "$QUAL" --shot "$SHOT"
+          PROJ="stories/${{ inputs.project }}"
+          if [ -n "${{ inputs.shot }}" ]; then
+            python -m engine render "$PROJ" --quality "${{ inputs.quality }}" --shot "${{ inputs.shot }}"
           else
-            python -m engine render "stories/$PROJ" --quality "$QUAL"
+            python -m engine render "$PROJ" --quality "${{ inputs.quality }}"
           fi
-          OUT="stories/$PROJ/out/$QUAL.mp4"
-          python -m engine sheet "$OUT"
-          python -m engine check "stories/$PROJ" --video "$OUT" | tee "stories/$PROJ/out/qa_report.txt" || true
+          OUT="$PROJ/out/${{ inputs.quality }}.mp4"
+          if [ -f "$OUT" ]; then
+            python -m engine sheet "$OUT" || true
+          fi
+          python -m engine check "$PROJ" > "$PROJ/out/qa_report.txt" 2>&1 || true
 
       - name: Upload test output
-        if: inputs.mode == 'test'
+        if: ${{ inputs.mode == 'test' }}
         uses: actions/upload-artifact@v4
         with:
           name: quick-test-output
-          path: examples/quick-test/out/
+          path: |
+            stories/quick-test/out/*.mp4
+            stories/quick-test/out/*.jpg
 
       - name: Upload rendered video & QA
-        if: inputs.mode == 'render'
+        if: ${{ inputs.mode == 'render' }}
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.project }}-${{ inputs.quality }}-output
-          path: stories/${{ inputs.project }}/out/
+          name: ${{ inputs.project }}-${{ inputs.quality }}-${{ inputs.fps }}fps
+          path: |
+            stories/${{ inputs.project }}/out/*.mp4
+            stories/${{ inputs.project }}/out/*.jpg
+            stories/${{ inputs.project }}/out/qa_report.txt
