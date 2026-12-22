@@ -1,0 +1,144 @@
+name: 3D Animation Studio
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Kya chalana hai?"
+        required: true
+        default: "test"
+        type: choice
+        options:
+          - test
+          - words
+          - render
+      project:
+        description: "Project folder name (e.g. video1)"
+        required: false
+        default: "video1"
+        type: string
+      quality:
+        description: "Render quality (sirf render mode ke liye)"
+        required: false
+        default: "draft"
+        type: choice
+        options:
+          - draft
+          - preview
+          - final
+      shot:
+        description: "Optional single shot name (blank = full video)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system OpenGL & FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libegl1 libgl1 libgl1-mesa-dri ffmpeg
+
+      - name: Patch engine for headless Linux EGL
+        run: |
+          python - << 'PY'
+          import pathlib
+          for rel in ("engine/__main__.py", "engine/renderer/__init__.py"):
+              p = pathlib.Path(rel)
+              p.write_text(
+                  p.read_text("utf-8").replace(
+                      "create_standalone_context(require=330)",
+                      "create_standalone_context(require=330, backend='egl')",
+                  ),
+                  "utf-8",
+              )
+          PY
+
+      - name: Generate words.json from voice.mp3
+        if: inputs.mode == 'words'
+        run: |
+          pip install -q faster-whisper
+          python - << 'PY'
+          import json, pathlib
+          from faster_whisper import WhisperModel
+
+          proj = "${{ inputs.project }}".strip() or "video1"
+          folder = pathlib.Path("stories") / proj
+          mp3 = folder / "voice.mp3"
+          if not mp3.exists():
+              raise FileNotFoundError(f"Missing {mp3}! Pehle stories/{proj}/voice.mp3 upload karo.")
+
+          model = WhisperModel("base", device="cpu", compute_type="int8")
+          segments, _ = model.transcribe(str(mp3), word_timestamps=True)
+          words, last = [], 0.0
+          for seg in segments:
+              for item in (seg.words or []):
+                  w = item.word.strip()
+                  if not w:
+                      continue
+                  s = max(last, round(float(item.start), 3))
+                  e = max(s, round(float(item.end), 3))
+                  words.append({"w": w, "s": s, "e": e})
+                  last = e
+
+          out = folder / "words.json"
+          out.write_text(json.dumps(words, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(f"DONE! {len(words)} words | {words[-1]['e']:.2f}s -> {out}")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "stories/${{ inputs.project }}/words.json"
+          git diff --cached --quiet || git commit -m "Add words.json for ${{ inputs.project }}"
+          git push
+
+      - name: Install engine requirements
+        if: inputs.mode != 'words'
+        run: pip install -q -r requirements.txt
+
+      - name: Run 6-sec quick-test
+        if: inputs.mode == 'test'
+        run: |
+          python -m engine doctor
+          python -m engine render examples/quick-test --quality draft
+          python -m engine sheet examples/quick-test/out/draft.mp4
+
+      - name: Render project video + QA check
+        if: inputs.mode == 'render'
+        run: |
+          PROJ="${{ inputs.project }}"
+          QUAL="${{ inputs.quality }}"
+          SHOT="${{ inputs.shot }}"
+          python -m engine doctor
+          if [ -n "$SHOT" ]; then
+            python -m engine render "stories/$PROJ" --quality "$QUAL" --shot "$SHOT"
+          else
+            python -m engine render "stories/$PROJ" --quality "$QUAL"
+          fi
+          OUT="stories/$PROJ/out/$QUAL.mp4"
+          python -m engine sheet "$OUT"
+          python -m engine check "stories/$PROJ" --video "$OUT" | tee "stories/$PROJ/out/qa_report.txt" || true
+
+      - name: Upload test output
+        if: inputs.mode == 'test'
+        uses: actions/upload-artifact@v4
+        with:
+          name: quick-test-output
+          path: examples/quick-test/out/
+
+      - name: Upload rendered video & QA
+        if: inputs.mode == 'render'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.project }}-${{ inputs.quality }}-output
+          path: stories/${{ inputs.project }}/out/
